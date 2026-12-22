@@ -1,148 +1,188 @@
 import AppKit
-import Vision
 import Carbon
 
-final class ShortcutField: NSControl {
-    override var stringValue: String { didSet { needsDisplay = true } }
-    override func draw(_ dirtyRect: NSRect) {
-        NSColor.textBackgroundColor.setFill(); bounds.fill()
-        NSColor.separatorColor.setStroke(); bounds.insetBy(dx: 0.5, dy: 0.5).frame()
-        (stringValue as NSString).draw(in: bounds.insetBy(dx: 8, dy: 5), withAttributes: [.font: NSFont.systemFont(ofSize: 14), .foregroundColor: NSColor.labelColor])
-    }
-    var onShortcut: ((UInt32, UInt32, String) -> Void)?
-    override var acceptsFirstResponder: Bool { true }
-    override func mouseDown(with event: NSEvent) { window?.makeFirstResponder(self); stringValue = "请按新快捷键" }
-    override func keyDown(with event: NSEvent) {
-        let f = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
-        var mods: UInt32 = 0; var label = ""
-        if f.contains(.control) { mods |= UInt32(controlKey); label += "⌃ " }
-        if f.contains(.option) { mods |= UInt32(optionKey); label += "⌥ " }
-        if f.contains(.shift) { mods |= UInt32(shiftKey); label += "⇧ " }
-        if f.contains(.command) { mods |= UInt32(cmdKey); label += "⌘ " }
-        guard mods != 0, let key = event.charactersIgnoringModifiers, !key.isEmpty, key.unicodeScalars.allSatisfy({ !CharacterSet.controlCharacters.contains($0) }) else { stringValue = "请按修饰键 + 字母或数字"; return }
-        onShortcut?(UInt32(event.keyCode), mods, label + key.uppercased())
-    }
-}
+let applicationName = Bundle.main.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String
+    ?? ProcessInfo.processInfo.processName
 
 final class CaptureOCR: NSObject, NSApplicationDelegate {
     var status: NSStatusItem!
     var busy = false
-    var hotKey: EventHotKeyRef?
+    private var captureID = 0
+    var selection: CaptureSelection?
+    lazy var bindings = Shortcuts()
+    lazy var settings = ShortcutSettings(bindings)
+    var items = [Command: NSMenuItem]()
+    var editors = [Editor]()
     var handler: EventHandlerRef?
-    var settingsWindow: NSWindow!
-    var shortcutField: ShortcutField!
-    var shortcutItem: NSMenuItem!
-    var activeKey: UInt32?
-    var activeMods: UInt32?
+    var monitor: Any?
     func applicationDidFinishLaunching(_ notification: Notification) {
         status = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
-        let icon = NSImage(systemSymbolName: "text.viewfinder", accessibilityDescription: "截图识字") ?? NSImage(systemSymbolName: "viewfinder", accessibilityDescription: "截图识字")
-        icon?.isTemplate = true
-        status.button?.image = icon
-        status.button?.imagePosition = .imageLeading
-        status.button?.toolTip = "截图识字"
+        status.button?.image = menuIcon()
+        status.button?.imagePosition = .imageOnly
+        status.button?.toolTip = applicationName
         status.button?.title = ""
-        buildWindow()
+        settings.changed = { [weak self] in self?.updateMenu() }
+        settings.run = { [weak self] command in self?.performCapture(command) }
         let menu = NSMenu()
-        let capture = NSMenuItem(title: "框选并复制文字", action: #selector(startCapture), keyEquivalent: "")
-        capture.target = self; menu.addItem(capture)
-        shortcutItem = NSMenuItem(title: "快捷键：⌃ ⌥ O", action: nil, keyEquivalent: "")
-        menu.addItem(shortcutItem)
-        let settings = NSMenuItem(title: "打开设置…", action: #selector(showSettings), keyEquivalent: "")
-        settings.target = self; menu.addItem(settings); menu.addItem(.separator())
-        let quit = NSMenuItem(title: "退出截图识字", action: #selector(quit), keyEquivalent: "q")
+        for command in Command.groups[0] {
+            let item = menu.addItem(withTitle: command.title, action: #selector(menuCapture), keyEquivalent: "")
+            item.tag = command.rawValue
+            item.target = self
+            items[command] = item
+        }
+        updateMenu()
+        menu.addItem(.separator())
+        let permission = menu.addItem(withTitle: "检查录屏权限…", action: #selector(checkPermission), keyEquivalent: "")
+        permission.target = self
+        let settingsItem = NSMenuItem(title: "打开设置…", action: #selector(showSettings), keyEquivalent: "")
+        settingsItem.target = self; menu.addItem(settingsItem); menu.addItem(.separator())
+        let quit = NSMenuItem(title: "退出 " + applicationName, action: #selector(quit), keyEquivalent: "q")
         quit.target = self; menu.addItem(quit); status.menu = menu
         var eventType = EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed))
-        InstallEventHandler(GetApplicationEventTarget(), { _, _, ptr in
+        InstallEventHandler(GetApplicationEventTarget(), { _, event, ptr in
             guard let ptr = ptr else { return noErr }
-            Unmanaged<CaptureOCR>.fromOpaque(ptr).takeUnretainedValue().startCapture()
+            var id = EventHotKeyID()
+            guard GetEventParameter(event, EventParamName(kEventParamDirectObject), EventParamType(typeEventHotKeyID), nil, MemoryLayout<EventHotKeyID>.size, nil, &id) == noErr, id.signature == 0x4f435254 else { return OSStatus(eventNotHandledErr) }
+            let owner = Unmanaged<CaptureOCR>.fromOpaque(ptr).takeUnretainedValue()
+            if let command = Command(rawValue: Int(id.id)) { owner.hotKeyPressed(command) }
             return noErr
         }, 1, &eventType, Unmanaged.passUnretained(self).toOpaque(), &handler)
-        let saved = UserDefaults.standard
-        let key = saved.object(forKey: "hotkeyCode") == nil ? UInt32(kVK_ANSI_O) : UInt32(saved.integer(forKey: "hotkeyCode"))
-        let mods = saved.object(forKey: "hotkeyMods") == nil ? UInt32(controlKey | optionKey) : UInt32(saved.integer(forKey: "hotkeyMods"))
-        let label = saved.string(forKey: "hotkeyLabel") ?? "⌃ ⌥ O"
-        if !registerShortcut(key, mods, label) { shortcutField.stringValue = "快捷键不可用，请重新设置" }
+        monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            self?.handleKey(event) == true ? nil : event
+        }
         showSettings()
     }
-    func buildWindow() {
-        settingsWindow = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 420, height: 250), styleMask: [.titled, .closable, .miniaturizable], backing: .buffered, defer: false)
-        settingsWindow.title = "截图识字"; settingsWindow.center(); settingsWindow.isReleasedWhenClosed = false
-        let view = settingsWindow.contentView!
-        let title = NSTextField(labelWithString: "截图识字")
-        title.font = NSFont.boldSystemFont(ofSize: 24); title.frame = NSRect(x: 28, y: 188, width: 300, height: 32); view.addSubview(title)
-        let info = NSTextField(labelWithString: "框选屏幕文字，识别后自动复制。")
-        info.textColor = .secondaryLabelColor; info.frame = NSRect(x: 28, y: 158, width: 360, height: 22); view.addSubview(info)
-        let label = NSTextField(labelWithString: "快捷键")
-        label.frame = NSRect(x: 28, y: 111, width: 65, height: 22); view.addSubview(label)
-        shortcutField = ShortcutField(frame: NSRect(x: 98, y: 107, width: 285, height: 28))
-        shortcutField.setAccessibilityElement(true); shortcutField.setAccessibilityLabel("快捷键输入框")
-        shortcutField.onShortcut = { [weak self] key, mods, label in
-            guard let self = self else { return }
-            if self.registerShortcut(key, mods, label) {
-                UserDefaults.standard.set(Int(key), forKey: "hotkeyCode"); UserDefaults.standard.set(Int(mods), forKey: "hotkeyMods"); UserDefaults.standard.set(label, forKey: "hotkeyLabel")
-                self.settingsWindow.makeFirstResponder(nil)
-            } else { self.shortcutField.stringValue = "快捷键被占用，请重新输入" }
+    func handleKey(_ event: NSEvent) -> Bool {
+        if settings.recording != nil && event.window === settings.window {
+            settings.keyDown(event)
+            return true
         }
-        view.addSubview(shortcutField)
-        let hint = NSTextField(labelWithString: "点击上方输入框，再按下想使用的组合键。")
-        hint.textColor = .secondaryLabelColor; hint.font = .systemFont(ofSize: 12); hint.frame = NSRect(x: 98, y: 83, width: 290, height: 20); view.addSubview(hint)
-        let button = NSButton(title: "开始截图识字", target: self, action: #selector(startCapture))
-        button.bezelStyle = .rounded; button.frame = NSRect(x: 258, y: 25, width: 130, height: 32); view.addSubview(button)
-    }
-    func registerShortcut(_ key: UInt32, _ mods: UInt32, _ label: String) -> Bool {
-        if activeKey == key && activeMods == mods { shortcutField.stringValue = label; return true }
-        var replacement: EventHotKeyRef?
-        let result = RegisterEventHotKey(key, mods, EventHotKeyID(signature: 0x4f435254, id: 2), GetApplicationEventTarget(), 0, &replacement)
-        guard result == noErr else { return false }
-        if let existing = hotKey { UnregisterEventHotKey(existing) }
-        hotKey = replacement; activeKey = key; activeMods = mods; shortcutField.stringValue = label; shortcutItem.title = "快捷键：" + label
+        if event.keyCode == kVK_Escape, let window = event.window, window.isKeyWindow,
+           editors.contains(where: { $0.reader?.window === window }) {
+            window.close()
+            return true
+        }
+        guard let editor = editors.first(where: { $0.window === event.window && $0.window.isKeyWindow }),
+              event.window?.attachedSheet == nil else { return false }
+        if event.keyCode == kVK_Escape { editor.dismiss(); return true }
+        if editor.pinned { return false }
+        guard let key = Shortcut.from(event),
+              let command = Command.allCases.first(where: { !$0.global && bindings.values[$0]?.matches(key) == true }) else { return false }
+        if !event.isARepeat { editor.execute(command) }
         return true
     }
+    func hotKeyPressed(_ command: Command) {
+        guard let key = bindings.values[command], !bindings.unavailable(command) else { return }
+        if settings.recording != nil { settings.assign(key) }
+        else { performCapture(command) }
+    }
+    func updateMenu() {
+        for (command, item) in items {
+            item.title = command.title
+            if let key = bindings.values[command], !bindings.unavailable(command) { item.title += "    " + key.name }
+        }
+    }
+    @objc func menuCapture(_ sender: NSMenuItem) {
+        if let command = Command(rawValue: sender.tag) { performCapture(command) }
+    }
     @objc func showSettings() {
-        NSApp.activate(ignoringOtherApps: true); settingsWindow.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+        let granted = CGPreflightScreenCaptureAccess()
+        settings.window.title = applicationName + (granted ? " · 设置" : " · 设置 · 请检查录屏权限")
+        settings.window.makeKeyAndOrderFront(nil)
     }
     @objc func quit() { NSApp.terminate(nil) }
-    @objc func startCapture() {
-        guard !busy else { return }
+    func performCapture(_ command: Command) {
+        settings.cancel()
+        guard !busy, command.global, let main = NSScreen.screens.first else { return }
+        captureID += 1
         busy = true
-        settingsWindow.orderOut(nil)
-        status.button?.toolTip = "框选文字…"
+        settings.window.orderOut(nil)
+        if command == .ocr {
+            capture(["-i"], frame: nil)
+        } else if command == .full {
+            capture(["-m", "-T", "1"], frame: main.frame)
+        } else {
+            selection = CaptureSelection(windowOnly: command == .window) { [weak self] target in
+                guard let self else { return }
+                self.selection = nil
+                guard let target else { self.finish("已取消"); return }
+                self.capture(target.arguments(primaryTop: main.frame.maxY), frame: target.frame)
+            }
+            selection?.show()
+        }
+    }
+    func capture(_ mode: [String], frame: CGRect?) {
+        status.button?.toolTip = "截图中…"
         let initial = NSPasteboard.general.changeCount
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/sbin/screencapture")
-        process.arguments = ["-i", "-c", "-x"]
+        process.arguments = mode + ["-c", "-x"]
         process.terminationHandler = { [weak self] p in
-            DispatchQueue.main.async { self?.captureFinished(code: p.terminationStatus, initial: initial) }
+            DispatchQueue.main.async { self?.captureFinished(code: p.terminationStatus, initial: initial, frame: frame) }
         }
         do { try process.run() } catch { finish("截图启动失败") }
     }
-    func captureFinished(code: Int32, initial: Int) {
+    func captureFinished(code: Int32, initial: Int, frame: CGRect?) {
         let board = NSPasteboard.general
-        guard code == 0, board.changeCount != initial, let image = NSImage(pasteboard: board), let cg = image.cgImage(forProposedRect: nil, context: nil, hints: nil) else { finish("已取消或截图失败"); return }
+        guard code == 0, board.changeCount != initial, let image = NSImage(pasteboard: board), let cg = image.cgImage(forProposedRect: nil, context: nil, hints: nil) else {
+            finish("已取消或截图失败")
+            if !CGPreflightScreenCaptureAccess() { promptForCapturePermission() }
+            return
+        }
+        if let frame {
+            finish("已复制截图")
+            let editor = Editor(cg, frame: frame)
+            editors.append(editor)
+            editor.onClose = { [weak self] closed in self?.editors.removeAll { $0 === closed } }
+            editor.show()
+            return
+        }
+        recognize(cg)
+    }
+    @objc func checkPermission() {
+        if CGPreflightScreenCaptureAccess() {
+            let dialog = NSAlert()
+            dialog.messageText = "SnipKit 已有录屏权限"
+            dialog.informativeText = Bundle.main.bundlePath
+            NSApp.activate(ignoringOtherApps: true)
+            dialog.runModal()
+        } else {
+            promptForCapturePermission()
+        }
+    }
+    func promptForCapturePermission() {
+        let dialog = NSAlert()
+        dialog.messageText = "请允许 SnipKit 录屏"
+        dialog.informativeText = "在系统设置的「录屏与系统录音」中开启 SnipKit。如果已开启但升级后无法截图，请移除旧条目，重新添加当前应用并重启。"
+        dialog.addButton(withTitle: "打开系统设置")
+        dialog.addButton(withTitle: "取消")
+        NSApp.activate(ignoringOtherApps: true)
+        if dialog.runModal() == .alertFirstButtonReturn {
+            NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture")!)
+        }
+    }
+    func recognize(_ cg: CGImage, board: NSPasteboard = .general) {
+        // Release the selector immediately. A late OCR result must not overwrite a new capture.
+        busy = false
+        let id = captureID
         let captured = board.changeCount
         status.button?.toolTip = "识别中…"
-        DispatchQueue.global(qos: .userInitiated).async {
-            let request = VNRecognizeTextRequest()
-            request.recognitionLevel = .accurate
-            request.usesLanguageCorrection = true
-            request.recognitionLanguages = ["zh-Hans", "en-US"]
-            do {
-                try VNImageRequestHandler(cgImage: cg, options: [:]).perform([request])
-                let result = (request.results ?? []).compactMap { $0.topCandidates(1).first?.string }.joined(separator: "\n")
-                DispatchQueue.main.async {
-                    guard NSPasteboard.general.changeCount == captured else { self.finish("剪贴板已改变"); return }
-                    guard !result.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { self.finish("未识别到文字"); return }
-                    board.clearContents()
-                    if board.setString(result, forType: .string) { self.finish("文字已复制 ✓") }
-                    else { self.finish("复制失败") }
-                }
-            } catch { DispatchQueue.main.async { self.finish("识别失败") } }
+        extractText(cg) { result in
+            guard id == self.captureID else { return }
+            guard let result else { self.finish("识别失败"); return }
+            guard board.changeCount == captured else { self.finish("剪贴板已改变"); return }
+            guard !result.isEmpty else { self.finish("未识别到文字"); return }
+            board.clearContents()
+            self.finish(board.setString(result, forType: .string) ? "文字已复制 ✓" : "复制失败")
         }
     }
     func finish(_ message: String) {
         busy = false; status.button?.toolTip = message
-        DispatchQueue.main.asyncAfter(deadline: .now() + 4) { if !self.busy { self.status.button?.toolTip = "截图识字" } }
+        let id = captureID
+        DispatchQueue.main.asyncAfter(deadline: .now() + 4) {
+            if self.captureID == id && !self.busy { self.status.button?.toolTip = applicationName }
+        }
     }
 }
 let app = NSApplication.shared
