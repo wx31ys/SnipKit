@@ -58,6 +58,7 @@ final class CaptureSelection {
     private var panels: [NSPanel] = []
     private var windows: [CaptureTarget] = []
     private var start: CGPoint?
+    private var draggingRegion = false
     private(set) var target: CaptureTarget?
     private var completion: ((CaptureTarget?) -> Void)?
 
@@ -82,6 +83,7 @@ final class CaptureSelection {
             let panel = SelectionPanel(contentRect: screen.frame, styleMask: [.borderless,.nonactivatingPanel],
                                        backing: .buffered, defer: false)
             panel.setFrame(screen.frame, display: false)
+            panel.animationBehavior = .none
             panel.level = .screenSaver
             panel.collectionBehavior = [.canJoinAllSpaces,.fullScreenAuxiliary,.ignoresCycle]
             panel.backgroundColor = .clear
@@ -109,12 +111,25 @@ final class CaptureSelection {
         if !pickingWindow { start = p }
         move(p)
     }
+    private func clickTarget(at point: CGPoint) -> CaptureTarget? {
+        if let window = windows.first(where: { $0.frame.contains(point) }) { return window }
+        guard !pickingWindow,
+              let screen = NSScreen.screens.first(where: { $0.frame.contains(point) }) else { return nil }
+        return CaptureTarget(frame: screen.frame)
+    }
     func move(_ p: CGPoint) {
-        if pickingWindow {
-            target = windows.first { $0.frame.contains(p) }
-        } else if let a = start {
-            let r = CGRect(x: a.x, y: a.y, width: p.x-a.x, height: p.y-a.y).standardized
-            target = r.isEmpty ? nil : CaptureTarget(frame: r)
+        guard completion != nil else { return }
+        if let a = start {
+            // Once a drag begins, returning to the origin must never capture a whole window.
+            if max(abs(p.x - a.x), abs(p.y - a.y)) >= 4 { draggingRegion = true }
+            if draggingRegion {
+                let r = CGRect(x: a.x, y: a.y, width: p.x-a.x, height: p.y-a.y).standardized
+                target = r.isEmpty ? nil : CaptureTarget(frame: r)
+            } else {
+                target = clickTarget(at: a)
+            }
+        } else {
+            target = clickTarget(at: p)
         }
         for panel in panels { panel.contentView?.needsDisplay = true }
     }
@@ -124,11 +139,22 @@ final class CaptureSelection {
     }
     func cancel() { finish(nil) }
     private func finish(_ value: CaptureTarget?) {
-        let action = completion
+        guard let action = completion else { return }
         completion = nil
+        // Window capture reads only the requested ID. Keep the highlight until
+        // the editor is ready, so there is no intervening frame of bare desktop.
+        if value?.windowID != nil {
+            // Never block a permission dialog behind a stalled screenshot.
+            for panel in panels { panel.ignoresMouseEvents = true }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { [weak self] in self?.dismiss() }
+            action(value)
+            return
+        }
+        dismiss()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.06) { action(value) }
+    }
+    func dismiss() {
         for panel in panels { panel.orderOut(nil) }
         panels.removeAll()
-        // Let the window server remove the selection overlay before reading the region.
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.06) { action?(value) }
     }
 }

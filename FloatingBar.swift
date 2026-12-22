@@ -1,6 +1,6 @@
 import AppKit
 
-final class ShotWindow: NSWindow {
+final class ShotWindow: NSPanel {
     override func constrainFrameRect(_ frameRect: NSRect, to screen: NSScreen?) -> NSRect { frameRect }
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { true }
@@ -11,6 +11,7 @@ final class BarPanel: NSPanel {
     init() {
         super.init(contentRect: NSRect(x: 0, y: 0, width: 320, height: 40), styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
         isReleasedWhenClosed = false
+        animationBehavior = .none
         hidesOnDeactivate = false
         backgroundColor = .clear
         isOpaque = false

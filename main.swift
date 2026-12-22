@@ -105,7 +105,6 @@ final class CaptureOCR: NSObject, NSApplicationDelegate {
         } else {
             selection = CaptureSelection(windowOnly: command == .window) { [weak self] target in
                 guard let self else { return }
-                self.selection = nil
                 guard let target else { self.finish("已取消"); return }
                 self.capture(target.arguments(primaryTop: main.frame.maxY), frame: target.frame)
             }
@@ -131,11 +130,11 @@ final class CaptureOCR: NSObject, NSApplicationDelegate {
             return
         }
         if let frame {
-            finish("已复制截图")
             let editor = Editor(cg, frame: frame)
             editors.append(editor)
             editor.onClose = { [weak self] closed in self?.editors.removeAll { $0 === closed } }
             editor.show()
+            finish("已复制截图")
             return
         }
         recognize(cg)
@@ -178,6 +177,8 @@ final class CaptureOCR: NSObject, NSApplicationDelegate {
         }
     }
     func finish(_ message: String) {
+        selection?.dismiss()
+        selection = nil
         busy = false; status.button?.toolTip = message
         let id = captureID
         DispatchQueue.main.asyncAfter(deadline: .now() + 4) {

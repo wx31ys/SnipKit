@@ -257,11 +257,14 @@ final class Editor: NSObject, NSWindowDelegate {
     init(_ image: CGImage, frame: CGRect, clipboard: NSPasteboard = .general) {
         self.clipboard = clipboard
         canvas = Canvas(image, size: frame.size)
-        window = ShotWindow(contentRect: frame, styleMask: [.borderless], backing: .buffered, defer: false)
+        window = ShotWindow(contentRect: frame, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
         super.init()
         window.isReleasedWhenClosed = false
         window.delegate = self
-        window.hasShadow = true
+        window.animationBehavior = .none
+        window.hidesOnDeactivate = false
+        window.collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary]
+        window.hasShadow = false
         window.contentView = canvas
         window.setFrame(frame, display: false)
         canvas.editor = self
@@ -320,12 +323,13 @@ final class Editor: NSObject, NSWindowDelegate {
         if pinned {
             pinned = false
             window.level = .normal
-            window.collectionBehavior = []
+            window.collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary]
             canvas.layer?.borderWidth = 1
             canvas.toolTip = nil
             window.invalidateCursorRects(for: canvas)
         }
-        NSApp.activate(ignoringOtherApps: true)
+        window.displayIfNeeded()
+        window.orderFrontRegardless()
         window.makeKeyAndOrderFront(nil)
         floating.place()
     }
