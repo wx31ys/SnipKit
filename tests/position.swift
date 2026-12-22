@@ -21,6 +21,12 @@ func escape(_ window: NSWindow) {
     app.postEvent(event, atStart:true)
     waitBriefly()
 }
+// Eraser hit testing must include curves and closed paths on pre-14 systems.
+for tool in [Command.box, .oval, .line, .arrow] {
+    let mark = Mark(tool:tool,color:.red,points:[.zero,CGPoint(x:100,y:100)])
+    let hit = CGPoint(x:50,y:(tool == .oval || tool == .box) ? 0 : 50)
+    assert(mark.contains(hit) && !mark.contains(CGPoint(x:150,y:150)))
+}
 let r = CGRect(x:104,y:214,width:360,height:180)
 let screens = NSScreen.screens
 let top = screens[0].frame.maxY
