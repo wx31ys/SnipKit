@@ -48,7 +48,19 @@ struct Mark {
             return CGRect(origin: a, size: (label as NSString).size(withAttributes: textStyle)).contains(p)
         }
         let stroke = path()
-        return stroke.cgPath.copy(strokingWithWidth: stroke.lineWidth+10, lineCap: .round, lineJoin: .round, miterLimit: 1).contains(p)
+        // NSBezierPath.cgPath requires macOS 14. Preserve subpaths on older Macs.
+        let outline = CGMutablePath()
+        var pts = [CGPoint](repeating: .zero, count: 3)
+        for i in 0..<stroke.elementCount {
+            switch stroke.element(at: i, associatedPoints: &pts) {
+            case .moveTo: outline.move(to: pts[0])
+            case .lineTo: outline.addLine(to: pts[0])
+            case .curveTo: outline.addCurve(to: pts[2], control1: pts[0], control2: pts[1])
+            case .closePath: outline.closeSubpath()
+            default: break
+            }
+        }
+        return outline.copy(strokingWithWidth: stroke.lineWidth+10, lineCap: .round, lineJoin: .round, miterLimit: 1).contains(p)
     }
 
     func draw(source: CGImage, bounds: CGRect) {

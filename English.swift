@@ -54,7 +54,11 @@ final class Reading: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
     }
     func start(_ command: Command) {
         guard ready else { return }
-        if command == .translate { translating = true; return }
+        if command == .translate {
+            if #available(macOS 14.4, *) { translating = true }
+            else { info = "系统翻译需要 macOS 14.4 或更高版本，可复制原文后翻译。" }
+            return
+        }
         guard command == .speak else { return }
         if speaking { stop(); return }
         guard let voice = AVSpeechSynthesisVoice(language: "en-US") else { info = "请先在系统设置中安装英语语音。"; return }
@@ -73,7 +77,6 @@ final class Reading: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
     }
 }
 
-@available(macOS 14.4, *)
 struct ReadingView: View {
     @ObservedObject var reading: Reading
     var body: some View {
@@ -85,8 +88,10 @@ struct ReadingView: View {
             }
             if !reading.info.isEmpty { Text(reading.info).foregroundStyle(.secondary) }
             HStack {
-                Button { reading.start(.translate) } label: { Label("翻译", systemImage: "character.bubble") }
-                    .translationPresentation(isPresented: $reading.translating, text: reading.text)
+                if #available(macOS 14.4, *) {
+                    Button { reading.start(.translate) } label: { Label("翻译", systemImage: "character.bubble") }
+                        .translationPresentation(isPresented: $reading.translating, text: reading.text)
+                }
                 Button { reading.start(.speak) } label: {
                     Label(reading.speaking ? "停止朗读" : "英文朗读", systemImage: reading.speaking ? "stop.fill" : "speaker.wave.2")
                 }
@@ -112,16 +117,10 @@ final class ReaderWindow: NSObject, NSWindowDelegate {
         window.isReleasedWhenClosed = false
         window.title = "原图文字 · 翻译与朗读"
         window.delegate = self
-        if #available(macOS 14.4, *) { window.contentView = NSHostingView(rootView: ReadingView(reading: reading)) }
+        window.contentView = NSHostingView(rootView: ReadingView(reading: reading))
         window.center()
     }
     func open(_ command: Command, image: CGImage) {
-        guard #available(macOS 14.4, *) else {
-            let alert = NSAlert()
-            alert.messageText = "请使用 macOS 14.4 或更高版本。"
-            alert.runModal()
-            return
-        }
         if let screen = NSScreen.screens.first(where: { $0.frame.contains(NSEvent.mouseLocation) }), !window.isVisible {
             let area = screen.visibleFrame
             window.setFrameOrigin(NSPoint(x: area.midX-window.frame.width/2, y: area.midY-window.frame.height/2))

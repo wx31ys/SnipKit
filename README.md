@@ -1,5 +1,7 @@
 # SnipKit
 
+支持 Apple 芯片和 Intel Mac，最低部署目标为 macOS 12。系统翻译需要 macOS 14.4 或以上版本。
+
 打开「SnipKit」后，可从设置窗口或菜单栏取景框图标操作。首次截图需要允许屏幕录制。更新后可在菜单栏点「检查录屏权限…」。若旧授权失效，请在系统设置的「录屏与系统录音」里移除旧条目，添加应用程序中的 SnipKit，允许后重启。
 
 ## 设置快捷键
@@ -30,4 +32,14 @@ Control + Option + O 默认直接框选识字，可在设置中修改。编辑�
 sh build.sh
 ```
 
-构建结果位于 `build/SnipKit.zip`。截图和快捷键的完整桌面操作仍需在目标电脑上验证。
+默认生成 `build/SnipKit-<版本>-universal-local.zip`，仅使用本机临时签名。通过网络传输后，macOS 可能阻止打开。不要关闭系统安全检查。
+
+### 正式分发
+
+先在钥匙串中配置 Developer ID Application 证书和对应私钥，并使用 notarytool 配置公证凭据。将证书名称和钥匙串配置名称分别放入环境变量 `DEVELOPER_ID` 和 `NOTARY_PROFILE`。运行以下命令会将签名后的应用提交给 Apple 公证。
+
+```sh
+sh build.sh release
+```
+
+通过公证、票据附加和解压后验证的包位于 `build/SnipKit-<版本>-universal-notarized.zip`。在目标 Mac 上解压，将 SnipKit.app 拖到「应用程序」后打开并允许录屏。
