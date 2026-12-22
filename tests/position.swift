@@ -36,6 +36,7 @@ let e = Editor(ctx.makeImage()!,frame:r)
 delegate.editors.append(e)
 e.show()
 awaitFocus(e.window)
+assert(e.window.styleMask.contains(.nonactivatingPanel) && e.window.animationBehavior == .none)
 assert(e.window.frame == r && e.canvas.bounds.size == r.size)
 func drag(_ editor: Editor) {
     let canvas = editor.canvas
@@ -59,10 +60,51 @@ e.floating.buttons[.pen]!.performClick(nil)
 assert(e.canvas.canMove && !e.floating.options.isVisible)
 e.window.setFrameOrigin(r.origin)
 waitBriefly()
+// Without show(), the window list is empty, simulating a bare desktop.
+for screen in screens {
+    let point = CGPoint(x:screen.frame.midX, y:screen.frame.midY)
+    var result: CaptureTarget?
+    let desktop = CaptureSelection(windowOnly:false) { result = $0 }
+    desktop.begin(point)
+    assert(desktop.target?.frame == screen.frame)
+    desktop.end(point)
+    waitBriefly()
+    assert(result?.frame == screen.frame && result?.windowID == nil)
+    assert(result?.arguments(primaryTop:top).first?.hasPrefix("-R") == true)
+    let dragDesktop = CaptureSelection(windowOnly:false) { result = $0 }
+    dragDesktop.begin(point)
+    dragDesktop.end(CGPoint(x:point.x+80,y:point.y+50))
+    waitBriefly()
+    assert(result?.frame == CGRect(origin:point,size:CGSize(width:80,height:50)))
+    let onlyWindow = CaptureSelection(windowOnly:true) { _ in }
+    onlyWindow.move(point)
+    assert(onlyWindow.target == nil)
+}
 let region = CaptureSelection(windowOnly:false) { value in assert(value?.frame == r) }
 region.show()
 region.begin(CGPoint(x:r.maxX,y:r.maxY))
 region.end(r.origin)
+waitBriefly()
+let center = CGPoint(x:r.midX,y:r.midY)
+for offset in [0, 2] {
+    var clicked: CaptureTarget?
+    let auto = CaptureSelection(windowOnly:false) { clicked = $0 }
+    auto.show()
+    auto.move(center)
+    assert(auto.target?.windowID == CGWindowID(e.window.windowNumber))
+    auto.begin(center)
+    auto.end(CGPoint(x:center.x + CGFloat(offset), y:center.y))
+    waitBriefly()
+    assert(app.windows.contains { $0.level == .screenSaver && $0.isVisible })
+    auto.dismiss()
+    assert(clicked?.arguments(primaryTop:top) == ["-o", "-l", String(e.window.windowNumber)])
+}
+let backtrack = CaptureSelection(windowOnly:false) { assert($0 == nil) }
+backtrack.show()
+backtrack.begin(center)
+backtrack.move(r.origin)
+assert(backtrack.target?.windowID == nil)
+backtrack.end(center)
 waitBriefly()
 let pick = CaptureSelection(windowOnly:true) { _ in }
 pick.show()
