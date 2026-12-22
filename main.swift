@@ -64,6 +64,11 @@ final class CaptureOCR: NSObject, NSApplicationDelegate {
         }
         guard let editor = editors.first(where: { $0.window === event.window && $0.window.isKeyWindow }),
               event.window?.attachedSheet == nil else { return false }
+        if editor.canvas.typing {
+            if (event.window?.firstResponder as? NSTextView)?.hasMarkedText() == true { return false }
+            if event.keyCode == kVK_Escape { editor.canvas.finishText(cancel:true); return true }
+            if !event.modifierFlags.contains(.command) || ["a","c","v","x","z"].contains(event.charactersIgnoringModifiers?.lowercased() ?? "") { return false }
+        }
         if event.keyCode == kVK_Escape { editor.dismiss(); return true }
         if editor.pinned { return false }
         guard let key = Shortcut.from(event),

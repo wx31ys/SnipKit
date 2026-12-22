@@ -115,6 +115,7 @@ final class ReaderWindow: NSObject, NSWindowDelegate {
         reading = Reading(clipboard: clipboard)
         super.init()
         window.isReleasedWhenClosed = false
+        window.level = NSWindow.Level(rawValue: ShotWindow.editingLevel.rawValue + 1)
         window.title = "原图文字 · 翻译与朗读"
         window.delegate = self
         window.contentView = NSHostingView(rootView: ReadingView(reading: reading))

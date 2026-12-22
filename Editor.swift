@@ -7,6 +7,7 @@ struct Mark {
     let color: NSColor
     var points: [CGPoint]
     var label = ""
+    var textSize: CGSize = .zero
 
     var width: CGFloat = 3
     var pixelSize: CGFloat = 12
@@ -42,30 +43,25 @@ struct Mark {
         return path
     }
 
-    func contains(_ p: CGPoint) -> Bool {
-        if tool == .mosaic { return rect.contains(p) }
-        if tool == .text, let a = points.first {
-            return CGRect(origin: a, size: (label as NSString).size(withAttributes: textStyle)).contains(p)
-        }
-        let stroke = path()
-        // NSBezierPath.cgPath requires macOS 14. Preserve subpaths on older Macs.
-        let outline = CGMutablePath()
-        var pts = [CGPoint](repeating: .zero, count: 3)
-        for i in 0..<stroke.elementCount {
-            switch stroke.element(at: i, associatedPoints: &pts) {
-            case .moveTo: outline.move(to: pts[0])
-            case .lineTo: outline.addLine(to: pts[0])
-            case .curveTo: outline.addCurve(to: pts[2], control1: pts[0], control2: pts[1])
-            case .closePath: outline.closeSubpath()
-            default: break
-            }
-        }
-        return outline.copy(strokingWithWidth: stroke.lineWidth+10, lineCap: .round, lineJoin: .round, miterLimit: 1).contains(p)
-    }
-
     func draw(source: CGImage, bounds: CGRect) {
         guard let a = points.first else { return }
-        if tool == .text { (label as NSString).draw(at: a, withAttributes: textStyle); return }
+        if tool == .eraser, let context = NSGraphicsContext.current?.cgContext {
+            context.saveGState()
+            context.setBlendMode(.clear)
+            context.setLineWidth(width)
+            context.setLineCap(.round)
+            context.setLineJoin(.round)
+            context.fillEllipse(in: CGRect(x:a.x-width/2,y:a.y-width/2,width:width,height:width))
+            context.addLines(between: points)
+            context.strokePath()
+            context.restoreGState()
+            return
+        }
+        if tool == .text {
+            (label as NSString).draw(with:CGRect(origin:a,size:textSize),
+                                     options:[.usesLineFragmentOrigin,.usesFontLeading],attributes:textStyle)
+            return
+        }
         if tool == .mosaic {
             let area = rect.intersection(bounds)
             guard !area.isEmpty, let context = NSGraphicsContext.current?.cgContext else { return }
@@ -130,6 +126,34 @@ struct ShotZoom {
     }
 }
 
+private final class InlineText: NSTextView {
+    weak var canvas: Canvas?
+    override func insertNewline(_ sender: Any?) {
+        if NSApp.currentEvent?.modifierFlags.contains(.shift) == true {
+            super.insertNewline(sender)
+        } else { canvas?.finishText() }
+    }
+    override func cancelOperation(_ sender: Any?) { canvas?.finishText(cancel: true) }
+    override func didChangeText() {
+        super.didChangeText()
+        canvas?.layoutText()
+    }
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        if event.modifierFlags.intersection(.deviceIndependentFlagsMask) == .command {
+            switch event.charactersIgnoringModifiers {
+            case "a": selectAll(nil)
+            case "c": copy(nil)
+            case "x": cut(nil)
+            case "v": pasteAsPlainText(nil)
+            case "z": undoManager?.undo()
+            default: return super.performKeyEquivalent(with:event)
+            }
+            return true
+        }
+        return super.performKeyEquivalent(with:event)
+    }
+}
+
 final class Canvas: NSView {
     weak var editor: Editor?
     let original: CGRect
@@ -153,12 +177,59 @@ final class Canvas: NSView {
         redoStack.removeAll()
         changed?()
     }
-    func erase(_ p: CGPoint) {
-        guard let i = marks.lastIndex(where: { $0.contains(p) }) else { return }
-        var next = marks
-        next.remove(at: i)
-        commit(next)
+    private var input: InlineText?
+    private var textAnchor = CGPoint.zero
+    var typing: Bool { input != nil }
+    private func beginText(at p: CGPoint) {
+        let field = InlineText(frame: NSRect(x:0,y:0,width:32,height:30))
+        input = field
+        textAnchor = p
+        field.canvas = self
+        field.drawsBackground = false
+        field.isRichText = false
+        field.allowsUndo = true
+        field.isVerticallyResizable = false
+        field.textContainerInset = .zero
+        field.textContainer?.lineFragmentPadding = 0
+        field.textContainer?.widthTracksTextView = false
+        field.wantsLayer = true
+        field.layer?.borderColor = NSColor.systemBlue.cgColor
+        field.layer?.borderWidth = 1
+        addSubview(field)
+        layoutText()
+        window?.makeFirstResponder(field)
     }
+    func layoutText() {
+        guard let field = input else { return }
+        let scale = bounds.width / original.width
+        let font = NSFont.boldSystemFont(ofSize:(12 + width*2)*scale)
+        if field.font != font { field.font = font }
+        if field.textColor != ink { field.textColor = ink }
+        field.insertionPointColor = ink
+        let size = ((field.string + "|") as NSString).size(withAttributes:[.font:font])
+        let w = min(bounds.width, max(32, ceil(size.width)+8))
+        field.textContainer?.containerSize = CGSize(width:w,height:100000)
+        guard let layout = field.layoutManager, let container = field.textContainer else { return }
+        layout.ensureLayout(for:container)
+        let line = layout.defaultLineHeight(for:font)
+        let h = min(bounds.height,ceil(max(line,layout.usedRect(for:container).height,layout.extraLineFragmentRect.maxY))+3)
+        let top = min(bounds.height,textAnchor.y*scale + line/2)
+        field.frame = CGRect(x:min(textAnchor.x*scale,bounds.width-w),
+                             y:max(0,top-h),width:w,height:h)
+    }
+    func finishText(cancel: Bool = false) {
+        guard let field = input else { return }
+        input = nil
+        let value = field.string
+        let origin = imagePoint(field.frame.origin)
+        let size = CGSize(width:field.frame.width*original.width/bounds.width,
+                          height:field.frame.height*original.height/bounds.height)
+        window?.makeFirstResponder(nil)
+        field.removeFromSuperview()
+        guard !cancel, !value.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty else { return }
+        commit(marks + [Mark(tool:.text,color:ink,points:[origin],label:value,textSize:size,width:width)])
+    }
+    var eraserSize: CGFloat = 12
     var draft: Mark? { didSet { needsDisplay = true } }
 
     init(_ image: CGImage, size: CGSize) {
@@ -183,8 +254,12 @@ final class Canvas: NSView {
     }
     private func render(_ context: CGContext) {
         context.draw(source, in: original)
+        // Clear only the annotation layer, leaving the captured image intact.
+        guard !marks.isEmpty || draft != nil else { return }
+        context.beginTransparencyLayer(auxiliaryInfo:nil)
         for mark in marks { mark.draw(source: source, bounds: original) }
         draft?.draw(source: source, bounds: original)
+        context.endTransparencyLayer()
     }
 
     // Render annotations in the same coordinates as the preview at native pixel resolution.
@@ -200,9 +275,10 @@ final class Canvas: NSView {
         return bitmap
     }
 
-    override func resetCursorRects() { addCursorRect(bounds, cursor: canMove ? .openHand : .crosshair) }
+    override func resetCursorRects() { addCursorRect(bounds, cursor: canMove ? .openHand : (tool == .text ? .iBeam : .crosshair)) }
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { canMove }
     override func mouseDown(with event: NSEvent) {
+        if typing { finishText(); return }
         guard let tool, editor?.pinned != true else {
             window?.makeKeyAndOrderFront(nil)
             if editor?.pinned == true && event.clickCount == 2 {
@@ -213,20 +289,9 @@ final class Canvas: NSView {
             return
         }
         let p = imagePoint(convert(event.locationInWindow, from: nil))
-        if tool == .eraser { erase(p); return }
-        var mark = Mark(tool: tool, color: ink, points: [p], width: width, pixelSize: pixelSize)
-        if tool == .text {
-            let alert = NSAlert()
-            alert.messageText = "添加文字"
-            let field = NSTextField(frame: CGRect(x: 0, y: 0, width: 280, height: 26))
-            alert.accessoryView = field
-            alert.addButton(withTitle: "添加")
-            alert.addButton(withTitle: "取消")
-            alert.window.initialFirstResponder = field
-            guard alert.runModal() == .alertFirstButtonReturn, !field.stringValue.isEmpty else { return }
-            mark.label = field.stringValue
-            commit(marks + [mark])
-        } else { draft = mark }
+        if tool == .text { beginText(at:p); return }
+        if tool == .eraser && marks.isEmpty { return }
+        draft = Mark(tool: tool, color: ink, points: [p], width: tool == .eraser ? eraserSize : width, pixelSize: pixelSize)
     }
     override func mouseDragged(with event: NSEvent) {
         if let offset = dragOffset, let window {
@@ -236,14 +301,13 @@ final class Canvas: NSView {
         }
         guard !canMove else { return }
         let p = imagePoint(convert(event.locationInWindow, from: nil))
-        if tool == .eraser { erase(p); return }
         draft?.points.append(p)
     }
     override func mouseUp(with event: NSEvent) {
         dragOffset = nil
         guard let mark = draft else { return }
         draft = nil
-        if mark.points.count > 1 { commit(marks + [mark]) }
+        if mark.tool == .eraser || mark.points.count > 1 { commit(marks + [mark]) }
     }
     override func rightMouseDown(with event: NSEvent) {
         guard editor?.pinned == true else { return }
@@ -260,7 +324,7 @@ final class Editor: NSObject, NSWindowDelegate {
     var reader: ReaderWindow?
     let clipboard: NSPasteboard
     let canvas: Canvas
-    let window: NSWindow
+    let window: ShotWindow
     private(set) var pinned = false
     private var zoomState = ShotZoom()
     var onClose: ((Editor) -> Void)?
@@ -275,7 +339,7 @@ final class Editor: NSObject, NSWindowDelegate {
         window.delegate = self
         window.animationBehavior = .none
         window.hidesOnDeactivate = false
-        window.collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary]
+        window.enterEditingMode()
         window.hasShadow = false
         window.contentView = canvas
         window.setFrame(frame, display: false)
@@ -298,6 +362,7 @@ final class Editor: NSObject, NSWindowDelegate {
         let frame = zoomState.frame(window.frame, original: canvas.original.size, anchor: anchor, factor: factor)
         guard frame != window.frame else { return }
         window.setFrame(frame, display: true)
+        canvas.layoutText()
         floating.place()
     }
 
@@ -305,6 +370,7 @@ final class Editor: NSObject, NSWindowDelegate {
     func windowDidBecomeKey(_ notification: Notification) { floating.refresh() }
 
     func execute(_ command: Command) {
+        canvas.finishText()
         switch command {
         case .pin: stick()
         case .copy: copyShot()
@@ -334,8 +400,7 @@ final class Editor: NSObject, NSWindowDelegate {
     @objc func show() {
         if pinned {
             pinned = false
-            window.level = .normal
-            window.collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary]
+            window.enterEditingMode()
             canvas.layer?.borderWidth = 1
             canvas.toolTip = nil
             window.invalidateCursorRects(for: canvas)
@@ -376,8 +441,11 @@ final class Editor: NSObject, NSWindowDelegate {
         canvas.layer?.borderWidth = 0
         canvas.toolTip = "滚轮缩放 · 拖动移动 · 双击编辑 · Esc 关闭"
         window.invalidateCursorRects(for: canvas)
-        window.collectionBehavior = [.canJoinAllSpaces,.fullScreenAuxiliary]
-        window.level = .floating
+        var behavior: NSWindow.CollectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
+        if #available(macOS 13, *) { behavior.insert(.canJoinAllApplications) }
+        window.collectionBehavior = behavior
+        // Above ordinary panels and status windows, below menus and the selection overlay.
+        window.level = NSWindow.Level(rawValue: NSWindow.Level.statusBar.rawValue + 1)
         window.orderFrontRegardless()
     }
 }

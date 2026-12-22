@@ -71,9 +71,13 @@ final class CaptureSelection {
     func show() {
         guard let main = NSScreen.screens.first else { cancel(); return }
         let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
+        let shots = Set(NSApp.windows.compactMap { window -> CGWindowID? in
+            guard window is ShotWindow, window.isVisible, window.windowNumber > 0 else { return nil }
+            return CGWindowID(window.windowNumber)
+        })
         windows = list.compactMap { info in
             guard let number = info[kCGWindowNumber as String] as? CGWindowID,
-                  let layer = info[kCGWindowLayer as String] as? Int, layer == 0,
+                  let layer = info[kCGWindowLayer as String] as? Int, layer == 0 || shots.contains(number),
                   let raw = info[kCGWindowBounds as String] as? NSDictionary,
                   let rect = CGRect(dictionaryRepresentation: raw), !rect.isEmpty,
                   (info[kCGWindowAlpha as String] as? Double ?? 1) > 0 else { return nil }

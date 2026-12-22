@@ -1,6 +1,14 @@
 import AppKit
 
 final class ShotWindow: NSPanel {
+    // Above floating palettes, below modal dialogs and pinned shots.
+    static let editingLevel = NSWindow.Level(rawValue: NSWindow.Level.floating.rawValue + 1)
+    func enterEditingMode() {
+        level = Self.editingLevel
+        var behavior: NSWindow.CollectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary]
+        if #available(macOS 13, *) { behavior.insert(.canJoinAllApplications) }
+        collectionBehavior = behavior
+    }
     override func constrainFrameRect(_ frameRect: NSRect, to screen: NSScreen?) -> NSRect { frameRect }
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { true }
@@ -12,6 +20,7 @@ final class BarPanel: NSPanel {
         super.init(contentRect: NSRect(x: 0, y: 0, width: 320, height: 40), styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
         isReleasedWhenClosed = false
         animationBehavior = .none
+        level = ShotWindow.editingLevel
         hidesOnDeactivate = false
         backgroundColor = .clear
         isOpaque = false
@@ -136,7 +145,7 @@ final class FloatingBar: NSObject {
     func select(_ tool: Command) {
         guard let canvas = editor?.canvas else { return }
         canvas.tool = canvas.tool == tool ? nil : tool
-        expanded = canvas.tool != nil && canvas.tool != .eraser
+        expanded = canvas.tool != nil
         refresh()
         if expanded { rebuildOptions() }
         place()
@@ -144,14 +153,15 @@ final class FloatingBar: NSObject {
     func rebuildOptions() {
         guard let canvas = editor?.canvas, let v = options.contentView else { return }
         v.subviews.forEach { $0.removeFromSuperview() }
-        if canvas.tool == .mosaic {
+        if canvas.tool == .mosaic || canvas.tool == .eraser {
+            let erase = canvas.tool == .eraser
             options.setContentSize(NSSize(width: 228, height: 40))
-            let label = NSTextField(labelWithString: "马赛克大小")
+            let label = NSTextField(labelWithString: erase ? "橡皮大小" : "马赛克大小")
             label.frame = NSRect(x: 12, y: 10, width: 78, height: 20)
             v.addSubview(label)
-            let slider = NSSlider(value: Double(canvas.pixelSize), minValue: 3, maxValue: 40, target: self, action: #selector(pixel))
+            let slider = NSSlider(value: Double(erase ? canvas.eraserSize : canvas.pixelSize), minValue: erase ? 1 : 3, maxValue: 40, target: self, action: #selector(pixel))
             slider.frame = NSRect(x: 90, y: 8, width: 125, height: 24)
-            slider.setAccessibilityLabel("马赛克大小")
+            slider.setAccessibilityLabel(label.stringValue)
             v.addSubview(slider)
             return
         }
@@ -182,7 +192,12 @@ final class FloatingBar: NSObject {
         if sender.tag < widths.count { canvas.style.widthIndex = sender.tag }
         else { canvas.style.colorIndex = sender.tag - widths.count }
         canvas.style.store()
+        canvas.layoutText()
         rebuildOptions()
     }
-    @objc func pixel(_ sender: NSSlider) { editor?.canvas.pixelSize = CGFloat(sender.doubleValue) }
+    @objc func pixel(_ sender: NSSlider) {
+        guard let canvas = editor?.canvas else { return }
+        if canvas.tool == .eraser { canvas.eraserSize = CGFloat(sender.doubleValue) }
+        else { canvas.pixelSize = CGFloat(sender.doubleValue) }
+    }
 }
