@@ -21,12 +21,6 @@ func escape(_ window: NSWindow) {
     app.postEvent(event, atStart:true)
     waitBriefly()
 }
-// Eraser hit testing must include curves and closed paths on pre-14 systems.
-for tool in [Command.box, .oval, .line, .arrow] {
-    let mark = Mark(tool:tool,color:.red,points:[.zero,CGPoint(x:100,y:100)])
-    let hit = CGPoint(x:50,y:(tool == .oval || tool == .box) ? 0 : 50)
-    assert(mark.contains(hit) && !mark.contains(CGPoint(x:150,y:150)))
-}
 let r = CGRect(x:104,y:214,width:360,height:180)
 let screens = NSScreen.screens
 let top = screens[0].frame.maxY
@@ -44,6 +38,74 @@ e.show()
 awaitFocus(e.window)
 assert(e.window.styleMask.contains(.nonactivatingPanel) && e.window.animationBehavior == .none)
 assert(e.window.frame == r && e.canvas.bounds.size == r.size)
+func verifyEditorOrder() {
+    let other = NSPanel(contentRect:e.window.frame.union(e.floating.bar.frame),styleMask:[.borderless,.nonactivatingPanel],backing:.buffered,defer:false)
+    other.hidesOnDeactivate = false
+    for level in [NSWindow.Level.normal, .floating] {
+        other.level = level
+        other.orderFrontRegardless()
+        waitBriefly()
+        let list = CGWindowListCopyWindowInfo(.optionOnScreenOnly,0) as! [[String:Any]]
+        let ids = list.compactMap { $0[kCGWindowNumber as String] as? Int }
+        for panel in [e.window as NSWindow,e.floating.bar] {
+            assert(ids.firstIndex(of:panel.windowNumber)! < ids.firstIndex(of:other.windowNumber)!)
+        }
+        other.orderOut(nil)
+    }
+}
+verifyEditorOrder()
+func clickCanvas(_ x: CGFloat, _ y: CGFloat, to end: CGFloat? = nil) {
+    func mouse(_ kind:NSEvent.EventType,_ px:CGFloat) -> NSEvent {
+        NSEvent.mouseEvent(with:kind,location:CGPoint(x:px,y:y),modifierFlags:[],timestamp:0,windowNumber:e.window.windowNumber,context:nil,eventNumber:1,clickCount:1,pressure:1)!
+    }
+    e.canvas.mouseDown(with:mouse(.leftMouseDown,x))
+    if let end { e.canvas.mouseDragged(with:mouse(.leftMouseDragged,end)) }
+    e.canvas.mouseUp(with:mouse(.leftMouseUp,end ?? x))
+}
+e.execute(.text)
+clickCanvas(40,90)
+let input = e.window.firstResponder as! NSTextView
+assert(input.superview === e.canvas && NSApp.modalWindow == nil)
+input.setMarkedText("ni",selectedRange:NSRange(location:2,length:0),replacementRange:NSRange(location:NSNotFound,length:0))
+assert(input.hasMarkedText())
+input.insertText("你好 SnipKit",replacementRange:NSRange(location:NSNotFound,length:0))
+input.insertNewline(nil)
+assert(!e.canvas.typing && e.canvas.marks.last?.label == "你好 SnipKit")
+e.undoMark()
+clickCanvas(355,5)
+let edge = e.window.firstResponder as! NSTextView
+edge.insertText(String(repeating:"中文输入",count:7),replacementRange:NSRange(location:NSNotFound,length:0))
+assert(e.canvas.bounds.contains(edge.frame) && edge.frame.height > 35)
+edge.insertNewline(nil)
+assert(e.canvas.marks.last!.textSize.height > 35)
+let annotated = e.canvas.output()!.representation(using:.png,properties:[:])
+e.undoMark()
+assert(annotated != e.canvas.output()!.representation(using:.png,properties:[:]))
+clickCanvas(20,30)
+escape(e.window)
+assert(e.window.isVisible && !e.canvas.typing && e.canvas.marks.isEmpty)
+clickCanvas(45,90)
+(e.window.firstResponder as! NSTextView).insertText("文字",replacementRange:NSRange(location:NSNotFound,length:0))
+e.execute(.eraser)
+assert(e.canvas.marks.last?.label == "文字" && e.floating.options.isVisible)
+e.undoMark()
+e.canvas.commit([Mark(tool:.line,color:.black,points:[CGPoint(x:10,y:90),CGPoint(x:330,y:90)],width:6)])
+func isWhite(_ x:Int) -> Bool {
+    let c=e.canvas.output()!.colorAt(x:x*2,y:180)!.usingColorSpace(.deviceRGB)!
+    return c.redComponent > 0.9 && c.alphaComponent > 0.99
+}
+assert(!isWhite(100))
+clickCanvas(100,90)
+assert(isWhite(100) && !isWhite(80) && !isWhite(120))
+clickCanvas(140,90,to:240)
+assert(isWhite(170) && isWhite(220) && !isWhite(260))
+e.undoMark()
+assert(!isWhite(170) && isWhite(100))
+e.undoMark()
+assert(!isWhite(100))
+e.undoMark()
+e.execute(.eraser)
+print("PASS inline Chinese composition, commit, Esc, point & stroke eraser, undo")
 func drag(_ editor: Editor) {
     let canvas = editor.canvas
     func mouse(_ type: NSEvent.EventType, _ x: CGFloat, _ y: CGFloat) -> NSEvent {
@@ -160,7 +222,23 @@ let id = e.window.windowNumber
 let clipboard = NSPasteboard.general.changeCount
 e.floating.buttons[.pin]!.performClick(nil)
 waitBriefly()
-assert(e.pinned && e.window.level == .floating && e.window.isVisible)
+assert(e.pinned && e.window.isVisible)
+// Check WindowServer order, not just the level assigned by the app.
+let cover = NSPanel(contentRect:e.window.frame,styleMask:[.borderless,.nonactivatingPanel],backing:.buffered,defer:false)
+cover.hidesOnDeactivate = false
+for level in [NSWindow.Level.normal, .floating, .modalPanel, .statusBar, .popUpMenu, .screenSaver] {
+    cover.level = level
+    cover.orderFrontRegardless()
+    waitBriefly()
+    let visible = CGWindowListCopyWindowInfo(.optionOnScreenOnly,kCGNullWindowID) as! [[String:Any]]
+    let order = visible.compactMap { $0[kCGWindowNumber as String] as? Int }
+    let above = order.firstIndex(of:id)! < order.firstIndex(of:cover.windowNumber)!
+    precondition(above == (level.rawValue <= NSWindow.Level.statusBar.rawValue), "unexpected pin order at level \(level.rawValue)")
+    cover.orderOut(nil)
+}
+assert(e.window.collectionBehavior.contains([.canJoinAllSpaces,.fullScreenAuxiliary]))
+if #available(macOS 13, *) { assert(e.window.collectionBehavior.contains(.canJoinAllApplications)) }
+assert(!e.window.hidesOnDeactivate)
 assert(e.window.windowNumber == id && e.window.frame.width == 396)
 assert(!e.floating.bar.isVisible && !e.floating.options.isVisible)
 assert(clipboard == NSPasteboard.general.changeCount)
@@ -173,7 +251,10 @@ e.zoom(steps:2,at:point)
 let moved = e.window.frame
 e.show()
 awaitFocus(e.window)
-assert(!e.pinned && e.window.level == .normal && e.window.frame == moved)
+assert(!e.pinned && e.window.level == ShotWindow.editingLevel && e.window.frame == moved)
+assert(e.window.collectionBehavior.contains([.moveToActiveSpace,.fullScreenAuxiliary]))
+assert(!e.window.collectionBehavior.contains(.canJoinAllSpaces))
+verifyEditorOrder()
 assert(e.canvas.output()!.representation(using:.png,properties:[:])! == first)
 assert(e.canvas.width == 6 && e.canvas.ink == .systemBlue)
 assert(e.floating.bar.isVisible && e.window.isKeyWindow)

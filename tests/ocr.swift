@@ -41,7 +41,7 @@ Timer.scheduledTimer(withTimeInterval:0.3,repeats:false) { _ in
     let start = Date()
     e.floating.buttons[.recognize]!.performClick(nil)
     let reader = e.reader!
-    assert(reader.window.isVisible)
+    assert(reader.window.isVisible && reader.window.level.rawValue > e.window.level.rawValue)
     waitFor("read failed"){reader.reading.ready}
     let text = reader.reading.text
     print("recognition",Date().timeIntervalSince(start),"s",text.components(separatedBy:"\n").count,"lines",reader.reading.info)
